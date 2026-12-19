@@ -10,9 +10,10 @@ The scheduler runs hidden (pythonw), so check data/scheduler.log if you want to 
 import os
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
-from . import singleton
+from . import scheduler, singleton
 
 ROOT = Path(__file__).resolve().parent.parent
 SHORTCUT_NAME = "ATLAS scheduler.lnk"
@@ -71,6 +72,13 @@ def status() -> None:
         probe.close()
     installed = os.name == "nt" and (startup_folder() / SHORTCUT_NAME).exists()
     print(f"Starts at login: {'yes' if installed else 'no'}\nRunning now:     {'yes' if running else 'no'}")
+    last = scheduler._load_last_seen()
+    if last:
+        minutes = (datetime.now() - last).total_seconds() / 60
+        print(f"Last check:      {last:%H:%M:%S} ({minutes:.0f} minute(s) ago)")
+        if running and minutes > 3:
+            print("WARNING: it is running but has not checked for a while. It may be stuck; "
+                  "see data/scheduler.log, then restart it.")
 
 
 def remove() -> None:

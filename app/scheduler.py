@@ -27,6 +27,8 @@ GAP_SECONDS = POLL_SECONDS * 3     # a longer silence than this means the laptop
 GRACE_MIN = 5                      # still fire up to 5 min after the event starts
 MORNING_HOUR = 9                   # morning-of reminder time (also used for all-day items)
 SUMMARY_LINES = 4
+MAX_ATTEMPTS = 3                   # tries per reminder if the notification can't be shown
+ATTEMPTS = {}                      # reminder key -> failed tries so far
 
 log = logging.getLogger("atlas.scheduler")
 
@@ -157,8 +159,14 @@ def tick(now=None, path=storage.DATA_FILE, fired_file=FIRED_FILE, state_file=STA
             fired.update(f"{i.id}:{i.date}:{i.time or 'allday'}:missed" for i in missed)
 
     for key, item, text in due_reminders(items, now, fired):
-        log.info("Reminder: %s (%s)", item.title, text)
-        notify_fn(item.title, text)
+        log.info("Reminder due: %s (%s)", item.title, text)
+        if notify_fn(item.title, text) is False:          # None (a test stand-in) counts as success
+            ATTEMPTS[key] = ATTEMPTS.get(key, 0) + 1
+            if ATTEMPTS[key] < MAX_ATTEMPTS:
+                log.warning("Reminder NOT shown (try %d of %d); will try again next pass: %s",
+                            ATTEMPTS[key], MAX_ATTEMPTS, item.title)
+                continue
+            log.error("Giving up on this reminder after %d tries: %s", MAX_ATTEMPTS, item.title)
         fired.add(key)
 
     ids = {i.id for i in items}                     # forget records of items that no longer exist
@@ -184,11 +192,15 @@ def run() -> None:
         log.info("The scheduler is already running; this copy will exit.")
         return
     log.info("Scheduler started (checking every %ss)", POLL_SECONDS)
+    passes = 0
     while True:
         try:
             tick()
         except Exception:                           # one bad pass shouldn't kill the loop
             log.exception("Scheduler pass failed")
+        passes += 1
+        if passes % 60 == 0:
+            log.info("Still running (%d passes)", passes)
         time.sleep(POLL_SECONDS)
 
 

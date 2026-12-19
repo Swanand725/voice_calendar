@@ -47,6 +47,11 @@ def test_add_with_a_time_lists_the_reminders(tmp_path):
     assert "9:00 AM that day and 30 min before" in reply
 
 
+def test_a_reminder_that_is_due_right_away_says_so(tmp_path):
+    bot = make_bot(tmp_path, {"x": cmd("add", "Test", "2026-11-23", "09:50")})       # starts in 20 minutes
+    assert "within a minute" in bot.handle("x")
+
+
 def test_morning_reminder_is_not_promised_when_9am_has_passed(tmp_path):
     bot = make_bot(tmp_path, {"x": cmd("add", "Gym", "2026-11-23", "18:00")})     # today, now is 9:30
     reply = bot.handle("x")

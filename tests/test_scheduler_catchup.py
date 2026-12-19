@@ -95,3 +95,37 @@ def test_the_log_file_is_written(tmp_path):
         for handler in list(scheduler.log.handlers):
             scheduler.log.removeHandler(handler)
             handler.close()
+
+
+def test_a_notification_that_fails_is_retried_then_given_up(tmp_path):
+    scheduler.ATTEMPTS.clear()
+    calls = []
+
+    def failing(title, message):
+        calls.append(title)
+        return False
+
+    storage.add_item(make(), tmp_path / "cal.json")
+    f = files(tmp_path, [])
+    f["notify_fn"] = failing
+    for minute in (31, 32, 33, 34):
+        scheduler.tick(datetime(2026, 11, 24, 9, minute), **f)
+    assert len(calls) == 3                                   # three tries, then it stops
+    assert len(json.loads((tmp_path / "fired.json").read_text())) == 1
+
+
+def test_a_notification_that_fails_once_is_not_lost(tmp_path):
+    scheduler.ATTEMPTS.clear()
+    results = iter([False, True, True])
+    calls = []
+
+    def flaky(title, message):
+        calls.append(title)
+        return next(results)
+
+    storage.add_item(make(), tmp_path / "cal.json")
+    f = files(tmp_path, [])
+    f["notify_fn"] = flaky
+    for minute in (31, 32, 33):
+        scheduler.tick(datetime(2026, 11, 24, 9, minute), **f)
+    assert len(calls) == 2                                   # failed, then delivered, then done

@@ -155,6 +155,10 @@ def _reminder_summary(item, now) -> str:
         if item.morning_reminder and morning < start and now <= morning:
             parts.append(f"{_clock(f'{MORNING_HOUR:02d}:00')} that day")
         parts += [f"{m} min before" for m in sorted(item.reminders_min_before, reverse=True)]
+        text = " and ".join(parts) or "none"
+        if any(start - timedelta(minutes=m) <= now < start for m in item.reminders_min_before):
+            text += " (it starts soon, so you'll get a reminder within a minute)"
+        return text
     return " and ".join(parts) or "none"
 
 
