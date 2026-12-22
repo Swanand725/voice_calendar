@@ -6,6 +6,7 @@ released automatically when the program ends or crashes, so there are no stale l
 import socket
 
 SCHEDULER_PORT = 47653
+WIDGET_PORT = 47654
 
 
 def acquire(port: int = SCHEDULER_PORT):

@@ -11,7 +11,16 @@ import re
 from pathlib import Path
 
 CONFIG_FILE = Path(__file__).resolve().parent.parent / "data" / "config.json"
-DEFAULTS = {"model": "llama3.2:3b", "keep_alive": "10m"}
+DEFAULTS = {
+    "model": "llama3.2:3b",
+    "keep_alive": "10m",
+    "hotkey_open": "Ctrl+Alt+A",
+    "hotkey_hide": "Ctrl+Alt+H",
+    "hotkey_move": "Ctrl+Alt+M",
+    "widget_corner": "bottom-left",
+    "widget_margin": 16,
+    "widget_opacity": 0.95,
+}
 
 
 def load(path=CONFIG_FILE) -> dict:
@@ -35,3 +44,19 @@ def keep_alive_value(path=CONFIG_FILE):
     if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
         return int(value)
     return value
+
+
+def keep_alive_seconds(path=CONFIG_FILE) -> float:
+    """The keep_alive setting in seconds (negative values mean never unload)."""
+    value = keep_alive_value(path)
+    if isinstance(value, (int, float)):
+        return float("inf") if value < 0 else float(value)
+    text = str(value).strip().lower()
+    if text == "-1":
+        return float("inf")
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([smh])", text)
+    if m:
+        amount = float(m.group(1))
+        scale = {"s": 1, "m": 60, "h": 3600}[m.group(2)]
+        return amount * scale
+    return 600.0                               # safe default: 10 minutes
