@@ -14,6 +14,7 @@ class Event:
     label: str            # "10:00 AM", or "" for an all-day item
     kind: str = "yours"   # "yours" or "canvas" (other sources later)
     done: bool = False
+    id: str = ""
 
 
 @dataclass
@@ -27,7 +28,8 @@ class Cell:
 
 def _event(item) -> Event:
     return Event(item.title, _clock(item.time) if item.time else "",
-                 getattr(item, "source", None) or "yours", item.status == "done")
+                 getattr(item, "source", None) or "yours", item.status == "done",
+                 getattr(item, "id", ""))
 
 
 def month_weeks(items, year: int, month: int, today: date):

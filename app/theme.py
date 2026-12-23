@@ -12,9 +12,13 @@ DIM = "#7B8494"              # days outside this month or already past
 
 ACCENT = "#FF6B5E"           # today, the hotkey circle, buttons
 ACCENT_SOFT = "#FFB4AD"
-BLUE = "#7DB4FF"             # items imported from other calendars (Canvas, later)
+BLUE = "#7DB4FF"             # items imported from Canvas
 BLUE_TEXT = "#B9D6FF"
 BLUE_SUB = "#8FB8F0"
+
+TEAL = "#5CE1C6"             # items imported from Outlook
+TEAL_TEXT = "#C2F5EA"
+TEAL_SUB = "#8ADCC9"
 
 CARD_SIZE = (300, 226)       # the collapsed card, in pixels
 CARD_ALPHA = 0.88            # how solid the collapsed card's background is (0 to 1)

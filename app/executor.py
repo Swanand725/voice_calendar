@@ -25,7 +25,7 @@ from .scheduler import MORNING_HOUR
 MATCH_MIN = 0.6          # how similar a title must be to count as a match
 CLOSE_MIN = 0.4          # ...to be offered as "closest"
 TIE_MARGIN = 0.05        # items this close to the best score count as the same match
-BACKUPS_KEPT = 20
+BACKUPS_KEPT = 5
 UNDO_KEEP = 30                  # how many changes can be undone
 UNDO_MAX_AGE = timedelta(hours=24)   # older changes are left alone
 
@@ -324,6 +324,13 @@ class Assistant:
             return
         folder = self.path.parent / "backups"
         folder.mkdir(parents=True, exist_ok=True)
+        existing = sorted(folder.glob(f"{self.path.stem}-*.json"))
+        if existing:
+            try:
+                if existing[-1].read_bytes() == self.path.read_bytes():
+                    return                       # identical to the newest backup: skip duplicate
+            except OSError:
+                pass
         stamp = self.now_fn().strftime("%Y%m%d-%H%M%S")
         shutil.copy2(self.path, folder / f"{self.path.stem}-{stamp}.json")
         for old in sorted(folder.glob(f"{self.path.stem}-*.json"))[:-BACKUPS_KEPT]:

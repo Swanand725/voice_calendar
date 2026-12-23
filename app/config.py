@@ -20,6 +20,9 @@ DEFAULTS = {
     "widget_corner": "bottom-left",
     "widget_margin": 16,
     "widget_opacity": 0.95,
+    "canvas_ics_url": "",
+    "outlook_ics_url": "",
+    "sync_interval_min": 30,
 }
 
 

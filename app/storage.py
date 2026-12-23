@@ -1,20 +1,21 @@
 import json
 import os
 import tempfile
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from .models import Item, now_iso
 
 DATA_FILE = Path(__file__).resolve().parent.parent / "data" / "calendar.json"
+_ITEM_FIELDS = {f.name for f in fields(Item)}
 
 
 def _load(path: Path) -> list[Item]:
     if not path.exists():
         return []
     with open(path, encoding="utf-8") as f:
-        return [Item(**d) for d in json.load(f)]
+        return [Item(**{k: v for k, v in d.items() if k in _ITEM_FIELDS}) for d in json.load(f)]
 
 
 def _save(items: list[Item], path: Path) -> None:

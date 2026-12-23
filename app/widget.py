@@ -11,19 +11,22 @@ import logging
 import signal
 import sys
 import time
+from dataclasses import asdict
 from datetime import date, datetime
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QPoint, QPropertyAnimation, QRectF, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QFontMetrics, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QPushButton,
-                               QScrollArea, QVBoxLayout, QWidget)
+from PySide6.QtCore import QDate, QObject, QPoint, QPropertyAnimation, QRectF, Qt, QThread, QTime, QTimer, Signal
+from PySide6.QtGui import QAction, QColor, QCursor, QFont, QFontMetrics, QGuiApplication, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtWidgets import (QApplication, QCheckBox, QDateEdit, QDialog, QFormLayout, QFrame, QHBoxLayout,
+                               QLabel, QLineEdit, QMenu, QPushButton, QScrollArea, QSpinBox,
+                               QSystemTrayIcon, QTimeEdit, QVBoxLayout, QWidget)
 
-from . import config, singleton, storage, theme, widget_data, winutil
+from . import config, singleton, storage, sync, theme, widget_data, winutil
 from .executor import Assistant
 from .hotkey import HotkeyListener
 from .logbook import Logbook
+from .models import Item
 from .parser import ModelUnavailable, ask, build_system_prompt, parse
 
 DATA_DIR = storage.DATA_FILE.parent
@@ -55,6 +58,22 @@ def _font(px: int, weight=QFont.Weight.Normal, spacing: float = 0.0) -> QFont:
 
 def _text(p: QPainter, rect: QRectF, flags, s: str) -> None:
     p.drawText(rect, int(flags), s)
+
+
+def _make_tray_icon() -> QIcon:
+    size = 64
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(_color(theme.ACCENT), 4))
+    p.setBrush(_color(theme.BG))
+    p.drawEllipse(QRectF(4, 4, size - 8, size - 8))
+    p.setFont(_font(32, QFont.Weight.Bold))
+    p.setPen(_color(theme.ACCENT))
+    _text(p, QRectF(0, 0, size, size), ALIGN_CENTER, "A")
+    p.end()
+    return QIcon(pm)
 
 
 # ---------------------------------------------------------------------- collapsed card ---
@@ -176,16 +195,67 @@ class CollapsedCard(QWidget):
 
 class MonthView(QWidget):
     GAP, HEADER = 6, 26
+    day_clicked = Signal(object)      # datetime.date
+    event_clicked = Signal(str)       # item id
+    more_clicked = Signal(object)     # datetime.date
 
     def __init__(self):
         super().__init__()
         self.weeks = []
+        self._pill_rects = []         # [(QRectF, event_id), ...]
+        self._more_rects = []         # [(QRectF, date), ...]
+        self._day_rects = []          # [(QRectF, date), ...]
+        self.setMouseTracking(True)
 
     def set_weeks(self, weeks) -> None:
         self.weeks = weeks
         self.update()
 
+    def _hit_event(self, pos):
+        for rect, eid in reversed(self._pill_rects):
+            if eid and rect.contains(pos):
+                return eid
+        return None
+
+    def _hit_more(self, pos):
+        for rect, d in self._more_rects:
+            if rect.contains(pos):
+                return d
+        return None
+
+    def _hit_day(self, pos):
+        for rect, d in self._day_rects:
+            if rect.contains(pos):
+                return d
+        return None
+
+    def mouseMoveEvent(self, e):
+        pos = e.position()
+        over = (self._hit_event(pos) is not None
+                or self._hit_more(pos) is not None
+                or self._hit_day(pos) is not None)
+        self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
+
+    def mousePressEvent(self, e):
+        if e.button() != Qt.MouseButton.LeftButton:
+            return
+        pos = e.position()
+        eid = self._hit_event(pos)
+        if eid:
+            self.event_clicked.emit(eid)
+            return
+        more_day = self._hit_more(pos)
+        if more_day:
+            self.more_clicked.emit(more_day)
+            return
+        d = self._hit_day(pos)
+        if d:
+            self.day_clicked.emit(d)
+
     def paintEvent(self, _):
+        self._pill_rects = []
+        self._more_rects = []
+        self._day_rects = []
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         rows = max(len(self.weeks), 1)
@@ -199,6 +269,7 @@ class MonthView(QWidget):
         for r, week in enumerate(self.weeks):
             for c, cell in enumerate(week):
                 rect = QRectF(c * (cw + self.GAP), self.HEADER + self.GAP + r * (ch + self.GAP), cw, ch)
+                self._day_rects.append((rect, cell.day))
                 self._paint_cell(p, rect, cell)
 
     def _paint_cell(self, p: QPainter, rect: QRectF, cell) -> None:
@@ -220,23 +291,34 @@ class MonthView(QWidget):
             _text(p, QRectF(rect.left() + 10, rect.top() + 8, 40, 24), ALIGN_LEFT, str(cell.day.day))
 
         y = rect.top() + 36
+        total = len(cell.events)
         for n, event in enumerate(cell.events):
             height = 36 if event.label else 22
-            if y + height > rect.bottom() - 4:
-                p.setPen(_color(theme.MUTED))
-                p.setFont(_font(11))
-                _text(p, QRectF(rect.left() + 10, y, rect.width() - 20, 16), ALIGN_LEFT,
-                      f"+{len(cell.events) - n} more")
+            reserve = 18 if n < total - 1 else 0
+            if y + height + reserve > rect.bottom() - 4:
+                more_rect = QRectF(rect.left() + 8, y, rect.width() - 16, max(16.0, rect.bottom() - 4 - y))
+                self._more_rects.append((more_rect, cell.day))
+                p.setPen(_color(theme.ACCENT_SOFT))
+                p.setFont(_font(11, QFont.Weight.Medium))
+                _text(p, more_rect, ALIGN_LEFT, f"+{total - n} more")
                 break
-            self._paint_pill(p, QRectF(rect.left() + 8, y, rect.width() - 16, height), event)
+            pill_rect = QRectF(rect.left() + 8, y, rect.width() - 16, height)
+            if event.id:
+                self._pill_rects.append((pill_rect, event.id))
+            self._paint_pill(p, pill_rect, event)
             y += height + 4
 
     @staticmethod
     def _paint_pill(p: QPainter, rect: QRectF, event) -> None:
-        blue = event.kind == "canvas"
-        fill = _color(theme.BLUE, 0.18) if blue else _color("#FFFFFF", 0.10)
-        main = theme.BLUE_TEXT if blue else theme.TEXT
-        sub = theme.BLUE_SUB if blue else theme.MUTED
+        if event.kind == "canvas":
+            fill = _color(theme.BLUE, 0.18)
+            main, sub = theme.BLUE_TEXT, theme.BLUE_SUB
+        elif event.kind == "outlook":
+            fill = _color(theme.TEAL, 0.18)
+            main, sub = theme.TEAL_TEXT, theme.TEAL_SUB
+        else:
+            fill = _color("#FFFFFF", 0.10)
+            main, sub = theme.TEXT, theme.MUTED
         if event.done:
             fill.setAlphaF(fill.alphaF() * 0.6)
             main = sub = theme.DIM
@@ -255,6 +337,312 @@ class MonthView(QWidget):
             p.setFont(_font(10))
             p.setPen(_color(sub))
             _text(p, QRectF(rect.left() + 7, rect.top() + 19, rect.width() - 14, 14), ALIGN_LEFT, event.label)
+
+
+# -------------------------------------------------------------------- add event popup ---
+
+class AddEventDialog(QDialog):
+    """Google Calendar-style popup card for adding an item straight to storage (no LLM)."""
+
+    def __init__(self, initial_date: date, parent=None):
+        super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Popup)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setFixedWidth(340)
+        self.result_item = None
+        self._build(initial_date)
+
+    def _build(self, initial_date: date) -> None:
+        self.setStyleSheet(f"""
+            QDialog {{ background: transparent; }}
+            QFrame#card {{ background: {theme.TILE}; border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; }}
+            QLabel {{ color: {theme.MUTED}; font-family: "{theme.FONT}"; font-size: 12px; }}
+            QLabel#heading {{ color: {theme.TEXT}; font-size: 15px; font-weight: 700; }}
+            QLabel#error {{ color: {theme.ACCENT_SOFT}; font-size: 11px; }}
+            QLineEdit, QDateEdit, QTimeEdit, QSpinBox {{
+                background: {theme.BG}; color: {theme.TEXT}; border: 1px solid rgba(255,255,255,0.10);
+                border-radius: 10px; padding: 6px 10px; font-size: 13px; font-family: "{theme.FONT}";
+            }}
+            QLineEdit:focus, QDateEdit:focus, QTimeEdit:focus, QSpinBox:focus {{
+                border: 1px solid {theme.ACCENT};
+            }}
+            QTimeEdit:disabled {{ color: {theme.DIM}; }}
+            QCheckBox {{ color: {theme.TEXT}; font-family: "{theme.FONT}"; font-size: 12px; spacing: 6px; }}
+        """)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("card")
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(20, 18, 20, 16)
+        layout.setSpacing(12)
+
+        heading = QLabel("Add Event")
+        heading.setObjectName("heading")
+        layout.addWidget(heading)
+
+        form = QFormLayout()
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+
+        self.title_edit = QLineEdit()
+        self.title_edit.setPlaceholderText("Title (required)")
+        form.addRow("Title", self.title_edit)
+
+        self.date_edit = QDateEdit(QDate(initial_date.year, initial_date.month, initial_date.day))
+        self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        form.addRow("Date", self.date_edit)
+
+        time_row = QHBoxLayout()
+        time_row.setSpacing(8)
+        self.all_day_check = QCheckBox("All day")
+        self.all_day_check.setChecked(True)
+        self.time_edit = QTimeEdit(QTime(9, 0))
+        self.time_edit.setDisplayFormat("h:mm AP")
+        self.time_edit.setEnabled(False)
+        self.all_day_check.toggled.connect(lambda checked: self.time_edit.setEnabled(not checked))
+        time_row.addWidget(self.all_day_check)
+        time_row.addWidget(self.time_edit, 1)
+        form.addRow("Time", time_row)
+
+        self.location_edit = QLineEdit()
+        self.location_edit.setPlaceholderText("Place or room (optional)")
+        form.addRow("Place", self.location_edit)
+
+        self.notes_edit = QLineEdit()
+        self.notes_edit.setPlaceholderText("Notes (optional)")
+        form.addRow("Notes", self.notes_edit)
+
+        self.remind_spin = QSpinBox()
+        self.remind_spin.setRange(0, 1440)
+        self.remind_spin.setValue(30)
+        self.remind_spin.setSuffix(" min before")
+        form.addRow("Remind", self.remind_spin)
+
+        layout.addLayout(form)
+
+        self.error_label = QLabel("")
+        self.error_label.setObjectName("error")
+        self.error_label.hide()
+        layout.addWidget(self.error_label)
+
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addStretch()
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setFixedHeight(34)
+        cancel_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        cancel_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {theme.TEXT}; border: 1px solid rgba(255,255,255,0.14);"
+            f" border-radius: 17px; padding: 0 18px; font-size: 13px; font-family: '{theme.FONT}'; }}"
+            f" QPushButton:hover {{ background: rgba(255,255,255,0.06); }}"
+        )
+        cancel_btn.clicked.connect(self.reject)
+
+        add_btn = QPushButton("Add")
+        add_btn.setDefault(True)
+        add_btn.setFixedHeight(34)
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setStyleSheet(
+            f"QPushButton {{ background: {theme.ACCENT}; color: {theme.BG}; border: none; border-radius: 17px;"
+            f" padding: 0 22px; font-size: 13px; font-weight: 700; font-family: '{theme.FONT}'; }}"
+            f" QPushButton:hover {{ background: {theme.ACCENT_SOFT}; }}"
+        )
+        add_btn.clicked.connect(self._save)
+
+        buttons.addWidget(cancel_btn)
+        buttons.addWidget(add_btn)
+        layout.addLayout(buttons)
+
+        self.title_edit.returnPressed.connect(self._save)
+        self.location_edit.returnPressed.connect(self._save)
+        self.notes_edit.returnPressed.connect(self._save)
+        self.title_edit.setFocus()
+
+    def place_near(self, global_pos: QPoint) -> None:
+        self.adjustSize()
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        x = max(screen.left() + 8, min(global_pos.x() + 8, screen.right() - self.width() - 8))
+        y = max(screen.top() + 8, min(global_pos.y() + 8, screen.bottom() - self.height() - 8))
+        self.move(x, y)
+
+    def _save(self) -> None:
+        title = self.title_edit.text().strip()
+        if not title:
+            self.error_label.setText("Please enter a title.")
+            self.error_label.show()
+            self.title_edit.setFocus()
+            self.adjustSize()
+            return
+        d = self.date_edit.date()
+        iso_date = f"{d.year():04d}-{d.month():02d}-{d.day():02d}"
+        if self.all_day_check.isChecked():
+            time_str = None
+            reminders = []
+        else:
+            t = self.time_edit.time()
+            time_str = f"{t.hour():02d}:{t.minute():02d}"
+            mins = self.remind_spin.value()
+            reminders = [mins] if mins > 0 else []
+        self.result_item = Item(
+            title=title,
+            date=iso_date,
+            time=time_str,
+            reminders_min_before=reminders,
+            location=self.location_edit.text().strip(),
+            notes=self.notes_edit.text().strip(),
+        )
+        self.accept()
+
+
+# ------------------------------------------------------------------ all events popup ---
+
+class DayEventsDialog(QDialog):
+    """Scrollable popup showing every task for a day when clicking '+N more'."""
+
+    def __init__(self, day: date, items, on_toggle, on_delete, on_add, parent=None):
+        super().__init__(parent, Qt.WindowType.FramelessWindowHint | Qt.WindowType.Popup)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.setModal(True)
+        self.setFixedWidth(380)
+        self.day = day
+        self.on_toggle = on_toggle
+        self.on_delete = on_delete
+        self.on_add = on_add
+        self._build(items)
+
+    def _build(self, items) -> None:
+        self.setStyleSheet(f"""
+            QDialog {{ background: transparent; }}
+            QFrame#card {{ background: {theme.TILE}; border: 1px solid rgba(255,255,255,0.14); border-radius: 18px; }}
+            QLabel {{ color: {theme.TEXT}; font-family: "{theme.FONT}"; }}
+            QLabel#heading {{ font-size: 15px; font-weight: 700; }}
+            QScrollArea {{ background: transparent; border: none; }}
+            QScrollBar:vertical {{ width: 6px; background: transparent; }}
+            QScrollBar::handle:vertical {{ background: rgba(255,255,255,0.18); border-radius: 3px; }}
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+        """)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        card = QFrame()
+        card.setObjectName("card")
+        outer.addWidget(card)
+
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(10)
+
+        head_row = QHBoxLayout()
+        heading = QLabel(f"{self.day:%A, %B} {self.day.day}")
+        heading.setObjectName("heading")
+        count = QLabel(f"{len(items)} item{'s' if len(items) != 1 else ''}")
+        count.setStyleSheet(f"color: {theme.MUTED}; font-size: 12px;")
+        head_row.addWidget(heading)
+        head_row.addStretch()
+        head_row.addWidget(count)
+        layout.addLayout(head_row)
+
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        area.setMaximumHeight(320)
+        inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
+        rows = QVBoxLayout(inner)
+        rows.setContentsMargins(0, 0, 4, 0)
+        rows.setSpacing(6)
+
+        day_items = sorted(items, key=lambda i: (i.time is not None, i.time or ""))
+        for item in day_items:
+            row_card = QFrame()
+            row_card.setStyleSheet(f"background: {theme.CELL}; border-radius: 10px;")
+            rl = QHBoxLayout(row_card)
+            rl.setContentsMargins(10, 8, 8, 8)
+            rl.setSpacing(8)
+
+            src = getattr(item, "source", None) or "yours"
+            dot_color = theme.BLUE if src == "canvas" else (theme.TEAL if src == "outlook" else theme.TEXT)
+            if item.status == "done":
+                dot_color = theme.DIM
+            dot = QLabel("\u25CF")
+            dot.setStyleSheet(f"color: {dot_color}; font-size: 10px;")
+            rl.addWidget(dot)
+
+            info = QVBoxLayout()
+            info.setSpacing(1)
+            title = QLabel(item.title)
+            title_font = _font(12, QFont.Weight.Medium)
+            title_font.setStrikeOut(item.status == "done")
+            title.setFont(title_font)
+            title.setWordWrap(True)
+            title.setStyleSheet(f"color: {theme.DIM if item.status == 'done' else theme.TEXT};")
+            when = item.time or "All day"
+            meta_parts = [when]
+            if getattr(item, "location", ""):
+                meta_parts.append(item.location)
+            meta = QLabel(" \u00B7 ".join(meta_parts))
+            meta.setStyleSheet(f"color: {theme.MUTED}; font-size: 11px;")
+            info.addWidget(title)
+            info.addWidget(meta)
+            rl.addLayout(info, 1)
+
+            btn_style = (f"QPushButton {{ background: transparent; color: {theme.MUTED};"
+                         f" border: 1px solid rgba(255,255,255,0.12); border-radius: 10px;"
+                         f" padding: 3px 8px; font-size: 11px; font-family: '{theme.FONT}'; }}"
+                         f" QPushButton:hover {{ color: {theme.TEXT}; border-color: {theme.ACCENT}; }}")
+            toggle_btn = QPushButton("Undo" if item.status == "done" else "Done")
+            toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            toggle_btn.setStyleSheet(btn_style)
+            toggle_btn.clicked.connect(lambda _=False, it=item: self._do_and_close(lambda: self.on_toggle(it)))
+            del_btn = QPushButton("Del")
+            del_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            del_btn.setStyleSheet(btn_style)
+            del_btn.clicked.connect(lambda _=False, it=item: self._do_and_close(lambda: self.on_delete(it)))
+            rl.addWidget(toggle_btn)
+            rl.addWidget(del_btn)
+            rows.addWidget(row_card)
+
+        rows.addStretch()
+        area.setWidget(inner)
+        layout.addWidget(area)
+
+        foot = QHBoxLayout()
+        add_btn = QPushButton("+ Add event")
+        add_btn.setFixedHeight(32)
+        add_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        add_btn.setStyleSheet(
+            f"QPushButton {{ background: {theme.ACCENT}; color: {theme.BG}; border: none; border-radius: 16px;"
+            f" padding: 0 16px; font-size: 12px; font-weight: 700; font-family: '{theme.FONT}'; }}"
+            f" QPushButton:hover {{ background: {theme.ACCENT_SOFT}; }}"
+        )
+        add_btn.clicked.connect(lambda: self._do_and_close(lambda: self.on_add(self.day)))
+        close_btn = QPushButton("Close")
+        close_btn.setFixedHeight(32)
+        close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        close_btn.setStyleSheet(
+            f"QPushButton {{ background: transparent; color: {theme.MUTED}; border: 1px solid rgba(255,255,255,0.14);"
+            f" border-radius: 16px; padding: 0 14px; font-size: 12px; font-family: '{theme.FONT}'; }}"
+            f" QPushButton:hover {{ color: {theme.TEXT}; }}"
+        )
+        close_btn.clicked.connect(self.reject)
+        foot.addWidget(add_btn)
+        foot.addStretch()
+        foot.addWidget(close_btn)
+        layout.addLayout(foot)
+
+    def _do_and_close(self, fn) -> None:
+        self.accept()
+        fn()
+
+    def place_near(self, global_pos: QPoint) -> None:
+        self.adjustSize()
+        screen = QGuiApplication.primaryScreen().availableGeometry()
+        x = max(screen.left() + 8, min(global_pos.x() + 8, screen.right() - self.width() - 8))
+        y = max(screen.top() + 8, min(global_pos.y() + 8, screen.bottom() - self.height() - 8))
+        self.move(x, y)
 
 
 # ---------------------------------------------------------------------- expanded window ---
@@ -317,9 +705,16 @@ class ExpandedWindow(QWidget):
         today_button.setStyleSheet(f"QPushButton {{ border: 1px solid {theme.ACCENT}; border-radius: 17px; padding: 0 16px;"
                                    f" color: {theme.ACCENT}; font-size: 13px; font-weight: 600; background: transparent; }}")
         today_button.clicked.connect(lambda: self.month_step.emit(0))
-        hint = QLabel("Esc to close")
-        hint.setStyleSheet(f"color: {theme.MUTED}; font-size: 12px; margin-left: 10px;")
-        for widget in (self.prev_button, self.month_label, self.next_button, today_button, hint):
+        quit_button = QPushButton("Quit A.T.L.A.S.")
+        quit_button.setFixedHeight(34)
+        quit_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        quit_button.setStyleSheet(
+            f"QPushButton {{ border: 1px solid rgba(255,255,255,0.14); border-radius: 17px; padding: 0 16px;"
+            f" color: {theme.MUTED}; font-size: 13px; font-weight: 600; background: transparent; margin-left: 10px; }}"
+            f" QPushButton:hover {{ border-color: {theme.ACCENT}; color: {theme.ACCENT}; }}"
+        )
+        quit_button.clicked.connect(self.quit_requested.emit)
+        for widget in (self.prev_button, self.month_label, self.next_button, today_button, quit_button):
             hl.addWidget(widget)
         root.addWidget(header)
         rule = QFrame()
@@ -370,7 +765,9 @@ class ExpandedWindow(QWidget):
 
         self.talk_area = QScrollArea()
         self.talk_area.setWidgetResizable(True)
+        self.talk_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         inner = QWidget()
+        inner.setStyleSheet("background: transparent;")
         self.talk = QVBoxLayout(inner)
         self.talk.setContentsMargins(0, 0, 6, 0)
         self.talk.setSpacing(8)
@@ -389,14 +786,6 @@ class ExpandedWindow(QWidget):
         self.upcoming = QVBoxLayout()
         self.upcoming.setSpacing(12)
         layout.addLayout(self.upcoming)
-
-        quit_button = QPushButton("Quit A.T.L.A.S.")
-        quit_button.setFlat(True)
-        quit_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        quit_button.setStyleSheet(f"QPushButton {{ color: {theme.MUTED}; font-size: 11px; text-align: left; border: none; }}"
-                                  f" QPushButton:hover {{ color: {theme.TEXT}; }}")
-        quit_button.clicked.connect(self.quit_requested.emit)
-        layout.addWidget(quit_button)
         return side
 
     @staticmethod
@@ -426,8 +815,8 @@ class ExpandedWindow(QWidget):
         row.addWidget(label)
         if not user:
             row.addStretch()
-        self.talk.insertWidget(self.talk.count() - 1, container)
-        QTimer.singleShot(0, lambda: self.talk_area.verticalScrollBar().setValue(self.talk_area.verticalScrollBar().maximum()))
+        self.talk.insertWidget(0, container)
+        QTimer.singleShot(0, lambda: self.talk_area.verticalScrollBar().setValue(0))
         return container
 
     def add_message(self, text: str, user: bool) -> None:
@@ -470,8 +859,9 @@ class ExpandedWindow(QWidget):
             button.clicked.connect(lambda _=False, s=send: self.submitted.emit(s))
             row.addWidget(button)
         row.addStretch()
-        self.talk.insertWidget(self.talk.count() - 1, box)
+        self.talk.insertWidget(1, box)
         self._choices = box
+        QTimer.singleShot(0, lambda: self.talk_area.verticalScrollBar().setValue(0))
 
     def clear_choices(self) -> None:
         if self._choices is not None:
@@ -499,7 +889,12 @@ class ExpandedWindow(QWidget):
             empty.setStyleSheet(f"color: {theme.MUTED}; font-size: 13px;")
             self.upcoming.addWidget(empty)
         for title, when, kind in rows:
-            colour = theme.BLUE if kind == "canvas" else theme.TEXT
+            if kind == "canvas":
+                colour = theme.BLUE
+            elif kind == "outlook":
+                colour = theme.TEAL
+            else:
+                colour = theme.TEXT
             label = QLabel(f'<span style="color:{colour}">\u25CF</span>&nbsp; <span style="font-size:13px">{_escape(title)}</span>'
                            f'<br><span style="color:{theme.MUTED}; font-size:12px">&nbsp;&nbsp;&nbsp;&nbsp;{_escape(when)}</span>')
             label.setTextFormat(Qt.TextFormat.RichText)
@@ -580,6 +975,18 @@ class Warmer(QThread):
             log.info("Could not warm up the model: %s", e)
 
 
+class SyncWorker(QThread):
+    """Fetches configured Canvas/Outlook .ics feeds in the background."""
+    done = Signal(list)
+
+    def __init__(self, settings: dict, data_path: Path):
+        super().__init__()
+        self.settings, self.data_path = settings, data_path
+
+    def run(self) -> None:
+        self.done.emit(sync.sync_all(self.settings, path=self.data_path))
+
+
 # -------------------------------------------------------------------------- controller ---
 
 class Controller(QObject):
@@ -598,7 +1005,7 @@ class Controller(QObject):
         self.fullscreen = False
         self.moving = False
         self.last_model_use = 0.0
-        self.worker = self.warmer = None
+        self.worker = self.warmer = self.sync_worker = None
         self.keep_alive = config.keep_alive_seconds()
 
         self.card = CollapsedCard(settings["hotkey_open"], float(settings["widget_opacity"]))
@@ -608,12 +1015,18 @@ class Controller(QObject):
         self.window.month_step.connect(self._month_step)
         self.window.dismissed.connect(self.close_window)
         self.window.quit_requested.connect(QApplication.quit)
+        self.window.month.event_clicked.connect(self._on_event_clicked)
+        self.window.month.more_clicked.connect(self._on_more_clicked)
+        self.window.month.day_clicked.connect(self._on_day_clicked)
         self.hotkey_pressed.connect(self._on_hotkey)
         self.listener = None
+        self.tray = self._build_tray()
 
         self.files_timer = QTimer(self, interval=1500, timeout=self.refresh)
         self.clock_timer = QTimer(self, interval=20000, timeout=lambda: self.refresh(force=True))
         self.screen_timer = QTimer(self, interval=2000, timeout=self._check_fullscreen)
+        sync_min = max(1, int(settings.get("sync_interval_min", 30)))
+        self.sync_timer = QTimer(self, interval=sync_min * 60_000, timeout=self.sync_feeds)
 
     # ---- start up
     def start(self) -> None:
@@ -622,15 +1035,152 @@ class Controller(QObject):
         self._update_card_visibility()
         for timer in (self.files_timer, self.clock_timer, self.screen_timer):
             timer.start()
+        if sync.configured_feeds(self.settings):
+            self.sync_timer.start()
+            QTimer.singleShot(2000, self.sync_feeds)
         if self.use_hotkeys:
             bindings = {HOTKEY_OPEN: self.settings["hotkey_open"], HOTKEY_HIDE: self.settings["hotkey_hide"],
                         HOTKEY_MOVE: self.settings["hotkey_move"]}
             self.listener = HotkeyListener(bindings, self.hotkey_pressed.emit, on_error=lambda m: log.warning(m))
             self.listener.start()
+        if self.tray:
+            self.tray.show()
 
     def stop(self) -> None:
         if self.listener:
             self.listener.stop()
+        if self.tray:
+            self.tray.hide()
+
+    # ---- tray icon
+    def _build_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        tray = QSystemTrayIcon(_make_tray_icon(), self)
+        tray.setToolTip("A.T.L.A.S.")
+        menu = QMenu()
+        menu.setStyleSheet(
+            f"QMenu {{ background: {theme.TILE}; color: {theme.TEXT}; border: 1px solid rgba(255,255,255,0.12);"
+            f" padding: 6px; font-family: '{theme.FONT}'; font-size: 12px; }}"
+            f"QMenu::item {{ padding: 6px 18px; border-radius: 6px; }}"
+            f"QMenu::item:selected {{ background: {theme.ACCENT}; color: {theme.BG}; }}"
+        )
+        act_open = QAction("Open Calendar", menu)
+        act_hide = QAction("Hide Corner Card", menu)
+        act_move = QAction("Move Card Mode", menu)
+        act_move.setCheckable(True)
+        act_sync = QAction("Sync Feeds Now", menu)
+        act_quit = QAction("Quit A.T.L.A.S.", menu)
+        act_open.triggered.connect(self.toggle_window)
+        act_hide.triggered.connect(self.toggle_hidden)
+        act_move.triggered.connect(self.toggle_move)
+        act_sync.triggered.connect(self.sync_feeds)
+        act_quit.triggered.connect(QApplication.quit)
+        menu.addAction(act_open)
+        menu.addAction(act_hide)
+        menu.addAction(act_move)
+        menu.addAction(act_sync)
+        menu.addSeparator()
+        menu.addAction(act_quit)
+
+        def sync_labels():
+            act_open.setText(f"Close Calendar\t{self.settings['hotkey_open']}" if self.window.isVisible()
+                             else f"Open Calendar\t{self.settings['hotkey_open']}")
+            act_hide.setText(f"Show Corner Card\t{self.settings['hotkey_hide']}" if self.hidden_by_user
+                             else f"Hide Corner Card\t{self.settings['hotkey_hide']}")
+            act_move.setChecked(self.moving)
+            act_sync.setVisible(bool(sync.configured_feeds(self.settings)))
+
+        menu.aboutToShow.connect(sync_labels)
+        tray.setContextMenu(menu)
+        tray.activated.connect(lambda reason: self.toggle_window()
+                               if reason in (QSystemTrayIcon.ActivationReason.Trigger,
+                                             QSystemTrayIcon.ActivationReason.DoubleClick) else None)
+        return tray
+
+    # ---- external .ics feed sync
+    def sync_feeds(self) -> None:
+        if not sync.configured_feeds(self.settings):
+            return
+        if self.sync_worker and self.sync_worker.isRunning():
+            return
+        self.sync_worker = SyncWorker(self.settings, self.data_path)
+        self.sync_worker.done.connect(lambda _results: self.refresh(force=True))
+        self.sync_worker.start()
+
+    # ---- direct clicks in month view
+    def _calendar_menu(self) -> QMenu:
+        menu = QMenu(self.window)
+        menu.setStyleSheet(
+            f"QMenu {{ background: {theme.TILE}; color: {theme.TEXT}; border: 1px solid rgba(255,255,255,0.12);"
+            f" padding: 6px; font-family: '{theme.FONT}'; font-size: 12px; }}"
+            f"QMenu::item {{ padding: 6px 16px; border-radius: 6px; }}"
+            f"QMenu::item:disabled {{ color: {theme.MUTED}; }}"
+            f"QMenu::item:selected {{ background: {theme.ACCENT}; color: {theme.BG}; }}"
+        )
+        return menu
+
+    def _toggle_item_status(self, item) -> None:
+        new_status = "pending" if item.status == "done" else "done"
+        self.assistant._backup()
+        storage.update_item(item.id, path=self.data_path, status=new_status)
+        self.assistant._push_undo({"op": "restore", "id": item.id, "old": {"status": item.status},
+                                   "title": item.title})
+        self.refresh(force=True)
+
+    def _delete_item_direct(self, item) -> None:
+        self.assistant._backup()
+        if storage.delete_item(item.id, path=self.data_path):
+            self.assistant._push_undo({"op": "readd", "items": [asdict(item)]})
+            self.refresh(force=True)
+
+    def _on_event_clicked(self, item_id: str) -> None:
+        item = next((i for i in self.items if i.id == item_id), None)
+        if not item:
+            return
+        menu = self._calendar_menu()
+        when = item.time or "all day"
+        header = menu.addAction(f"{item.title}  ({when})")
+        header.setEnabled(False)
+        if getattr(item, "location", ""):
+            loc = menu.addAction(f"Place: {item.location}")
+            loc.setEnabled(False)
+        if getattr(item, "notes", ""):
+            note = menu.addAction(f"Notes: {item.notes}")
+            note.setEnabled(False)
+        menu.addSeparator()
+
+        toggle_label = "Mark pending" if item.status == "done" else "Mark done"
+        toggle_act = menu.addAction(toggle_label)
+        delete_act = menu.addAction("Delete")
+
+        chosen = menu.exec(QCursor.pos())
+        if chosen == toggle_act:
+            self._toggle_item_status(item)
+        elif chosen == delete_act:
+            self._delete_item_direct(item)
+
+    def _on_more_clicked(self, day: date) -> None:
+        day_items = [i for i in self.items if i.date == day.isoformat()]
+        dialog = DayEventsDialog(
+            day, day_items,
+            on_toggle=self._toggle_item_status,
+            on_delete=self._delete_item_direct,
+            on_add=self._on_day_clicked,
+            parent=self.window,
+        )
+        dialog.place_near(QCursor.pos())
+        dialog.exec()
+
+    def _on_day_clicked(self, day: date) -> None:
+        dialog = AddEventDialog(day, parent=self.window)
+        dialog.place_near(QCursor.pos())
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result_item is not None:
+            item = dialog.result_item
+            self.assistant._backup()
+            storage.add_item(item, path=self.data_path)
+            self.assistant._push_undo({"op": "remove", "id": item.id, "title": item.title})
+            self.refresh(force=True)
 
     # ---- state file
     def _load_state(self) -> dict:

@@ -81,3 +81,52 @@ def test_widget_data_helpers():
 
     assert widget_data.hotkey_lines("Ctrl+Alt+Space") == ("Ctrl + Alt", "+ Space")
     assert widget_data.hotkey_lines("Ctrl+K") == ("Ctrl + K", "")
+    assert all(ev.id for ev in today_cells[0].events)
+
+
+def test_backup_deduplication_and_cap(tmp_path):
+    from datetime import timedelta
+    from app.executor import BACKUPS_KEPT, Assistant
+
+    cal = tmp_path / "calendar.json"
+    cal.write_text('[{"v": 1}]', encoding="utf-8")
+    clock = [datetime(2026, 12, 22, 10, 0, 0)]
+
+    def tick():
+        clock[0] += timedelta(seconds=1)
+        return clock[0]
+
+    bot = Assistant(lambda p, t: None, path=cal, now_fn=tick)
+    bot._backup()
+    bot._backup()  # identical bytes -> should be skipped
+    assert len(list((tmp_path / "backups").glob("calendar-*.json"))) == 1
+
+    for n in range(BACKUPS_KEPT + 3):
+        cal.write_text(f'[{{"v": {n + 2}}}]', encoding="utf-8")
+        bot._backup()
+
+    assert len(list((tmp_path / "backups").glob("calendar-*.json"))) == BACKUPS_KEPT
+
+
+def test_manual_item_with_location_visible_to_assistant(tmp_path):
+    from types import SimpleNamespace
+    from app import storage
+    from app.executor import Assistant
+
+    cal = tmp_path / "calendar.json"
+    storage.add_item(
+        Item(title="Study group", date="2026-12-23", time="14:00", location="Library 204", notes="Bring laptop"),
+        path=cal,
+    )
+    loaded = storage.list_items(date="2026-12-23", path=cal)
+    assert len(loaded) == 1
+    assert loaded[0].location == "Library 204"
+    assert loaded[0].notes == "Bring laptop"
+
+    fake_parse = lambda phrase, today: SimpleNamespace(
+        cmd={"action": "list", "title": None, "date_text": "tomorrow", "date": "2026-12-23", "time": None},
+        notes=[], raw=None, seconds=0.0,
+    )
+    bot = Assistant(fake_parse, path=cal, now_fn=lambda: datetime(2026, 12, 22, 16, 0))
+    reply = bot.handle("what do I have tomorrow")
+    assert "Study group" in reply
